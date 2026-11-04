@@ -773,6 +773,21 @@ aos::unique_c_ptr<Message> SctpReadWrite::ReadMessage() {
       return result;
     }
 
+    // We don't send unordered messages, so a stream only has one message in
+    // progress.  Kernels without the fix for starting partial delivery above a
+    // gap can deliver an earlier message in the middle of a later one.
+    for (const aos::unique_c_ptr<Message> &candidate : partial_messages_) {
+      if (candidate->header.rcvinfo.rcv_assoc_id ==
+              result->header.rcvinfo.rcv_assoc_id &&
+          candidate->header.rcvinfo.rcv_sid == result->header.rcvinfo.rcv_sid) {
+        ABSL_CHECK_EQ(candidate->header.rcvinfo.rcv_ssn,
+                      result->header.rcvinfo.rcv_ssn)
+            << ": Kernel delivered messages out of order on stream "
+            << result->header.rcvinfo.rcv_sid
+            << ".  This kernel's SCTP partial delivery needs fixing.";
+      }
+    }
+
     auto partial_message_iterator =
         std::find_if(partial_messages_.begin(), partial_messages_.end(),
                      [&result](const aos::unique_c_ptr<Message> &candidate) {
@@ -1050,6 +1065,24 @@ bool SctpReadWrite::ProcessNotification(Message *message) {
         RefuseAssociation(assoc_change->sac_assoc_id);
         message->message_type = Message::kIDataRefused;
         return false;
+      }
+      // A restart throws away the rest of any message which was being delivered
+      // and starts the sequence numbers over without a partial delivery event,
+      // so those are never going to finish.  The caller still wants to hear
+      // about this.
+      if (assoc_change->sac_state == SCTP_RESTART ||
+          assoc_change->sac_state == SCTP_COMM_LOST ||
+          assoc_change->sac_state == SCTP_SHUTDOWN_COMP) {
+        for (auto iterator = partial_messages_.begin();
+             iterator != partial_messages_.end();) {
+          if (iterator->get()->header.rcvinfo.rcv_assoc_id ==
+              assoc_change->sac_assoc_id) {
+            FreeMessage(std::move(*iterator));
+            iterator = partial_messages_.erase(iterator);
+          } else {
+            ++iterator;
+          }
+        }
       }
     } break;
     case SCTP_PARTIAL_DELIVERY_EVENT: {
