@@ -52,6 +52,8 @@ class SctpClient {
   void SetMaxWriteSize(size_t max_size) { sctp_.SetMaxWriteSize(max_size); }
   void SetPoolSize(size_t pool_size) { sctp_.SetPoolSize(pool_size); }
 
+  bool interleaving() const { return sctp_.interleaving(); }
+
   void SetAssociationId(sctp_assoc_t sac_assoc_id) {
     sac_assoc_id_ = sac_assoc_id;
   }

@@ -243,6 +243,17 @@ bool ChannelState::TrySendData(const Context &context) {
           static_cast<int64_t>(
               context.monotonic_event_time.time_since_epoch().count()),
           fbb.GetSize(), time_to_live_ms);
+      switch (server_->last_send_failure()) {
+        case SctpReadWrite::SendFailure::kNone:
+          break;
+        case SctpReadWrite::SendFailure::kSendBufferFull:
+          peer.server_status->AddSendBufferFull(peer.node_index, channel_);
+          break;
+        case SctpReadWrite::SendFailure::kNoRoomForLargeMessage:
+          peer.server_status->AddNoRoomForLargeMessage(peer.node_index,
+                                                       channel_);
+          break;
+      }
       if (time_to_live_ms == 0) {
         // Reliable connection that failed to send; set a retry timer.
         retry_required = true;
@@ -725,6 +736,10 @@ void MessageBridgeServer::MessageReceived() {
     case Message::kOverflow:
       server_status_.MaybeIncrementInvalidConnectionCount(nullptr);
       NodeDisconnected(message->header.rcvinfo.rcv_assoc_id);
+      break;
+    case Message::kIDataRefused:
+      // We never heard from it, so we don't know which node it was.
+      server_status_.MaybeIncrementInvalidConnectionCount(nullptr);
       break;
   }
   server_.FreeMessage(std::move(message));

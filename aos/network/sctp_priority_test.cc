@@ -89,8 +89,9 @@ TEST(SctpPriorityTest, PrioritySchedulerReordersMessages) {
   }
 
   // Like the message bridge client, send the first message to establish the
-  // association.
-  ABSL_CHECK(client.Send(0, "connect", 0));
+  // association.  With I-DATA, that send fails if the handshake takes longer
+  // than the send timeout, but the association still comes up.
+  client.Send(0, "connect", 0);
   const sctp_assoc_t assoc_id = WaitForCommUp(&server);
   client.SetAssociationId(WaitForCommUp(&client));
 

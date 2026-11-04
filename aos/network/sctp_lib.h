@@ -21,6 +21,19 @@
 
 namespace aos::message_bridge {
 
+// Whether to use I-DATA chunks (RFC 8260), set with --sctp_idata.
+enum class SctpIDataMode {
+  // Use I-DATA when the kernel and the peer can, and DATA otherwise.
+  kAuto,
+  // Die if I-DATA can't be used.
+  kIData,
+  // Never use I-DATA.
+  kData,
+};
+bool AbslParseFlag(std::string_view text, SctpIDataMode *mode,
+                   std::string *error);
+std::string AbslUnparseFlag(SctpIDataMode mode);
+
 constexpr bool HasSctpAuth() { return HAS_SCTP_AUTH; }
 
 // Check if ipv6 is enabled.
@@ -65,6 +78,9 @@ struct Message {
     kNotification,
     // Client sent too large a message and was disconnected.
     kOverflow,
+    // An association came up without I-DATA under --sctp_idata=idata, and was
+    // disconnected.  The data is its SCTP_COMM_UP notification.
+    kIDataRefused,
   } message_type;
 
   size_t size = 0u;
@@ -146,6 +162,21 @@ class SctpReadWrite {
   bool SendMessage(int stream, std::string_view data, int time_to_live,
                    std::optional<struct sockaddr_storage> sockaddr_remote,
                    sctp_assoc_t snd_assoc_id);
+  // Checks that errno from sending a message is one which means the message
+  // just didn't get sent, and dies otherwise.
+  void CheckSendError(int error) const;
+  // Why the last SendMessage didn't send its message, as far as it's to do
+  // with room in the send buffer.
+  enum class SendFailure {
+    // It was sent, or failed for some other reason.
+    kNone,
+    // The kernel's send buffer was full.
+    kSendBufferFull,
+    // It was at least --sctp_large_message_size, and the send buffer didn't
+    // have enough room to spare for it.
+    kNoRoomForLargeMessage,
+  };
+  SendFailure last_send_failure() const { return last_send_failure_; }
 
   // Reads from the kernel until a complete message is received or it blocks.
   // Returns nullptr if the kernel blocks before returning a complete message.
@@ -155,6 +186,12 @@ class SctpReadWrite {
   bool Abort(sctp_assoc_t snd_assoc_id);
 
   int fd() const { return fd_; }
+
+  // Returns true if the socket asks for I-DATA (RFC 8260) on new associations.
+  // The peer needs to as well for it to be used.  Fragments of messages on
+  // different streams may be read in any order, so there can be a partial
+  // message per stream.
+  bool interleaving() const { return interleaving_; }
 
   void SetMaxReadSize(size_t max_size) {
     ABSL_CHECK(partial_messages_.empty())
@@ -191,17 +228,38 @@ class SctpReadWrite {
   void CloseSocket();
   void DoSetMaxSize();
 
+  // Returns true if a large message of this size should be sent right now.
+  bool SendBufferHasRoomFor(size_t size) const;
+  // What an association carries data in.
+  enum class AssociationChunks {
+    kData,
+    kIData,
+    // The association is gone, so there's no telling.
+    kGone,
+  };
+  // Returns what an association negotiated.
+  AssociationChunks GetAssociationChunks(sctp_assoc_t assoc_id) const;
+
   // Examines a notification message for ones we handle here.
-  // Returns true if the notification was handled by this class.
-  bool ProcessNotification(const Message *message);
+  // Returns true if the notification was handled by this class.  May change
+  // the message's type to tell the caller what was done about it.
+  bool ProcessNotification(Message *message);
+  // Disconnects an association, and everything it sent which hasn't been read
+  // yet, without the caller hearing anything more about it.
+  void RefuseAssociation(sctp_assoc_t assoc_id);
 
   int fd_ = -1;
+
+  bool interleaving_ = false;
 
   // We use this as a unique identifier that just increments for each message.
   uint32_t send_ppid_ = 0;
 
   size_t max_read_size_ = 1000;
   size_t max_write_size_ = 1000;
+  // The max_read_size_ we last warned about SO_RCVBUF being too small for, so
+  // setting the read and write sizes doesn't warn twice.
+  size_t rcvbuf_warned_size_ = 0;
 
   // TODO(james): It is not clear to me that we really need to be doing this
   // aos::unique_c_ptr thing here; the memory in Message does not need to be
@@ -212,6 +270,8 @@ class SctpReadWrite {
 
   bool use_pool_ = false;
   std::vector<aos::unique_c_ptr<Message>> free_messages_;
+
+  SendFailure last_send_failure_ = SendFailure::kNone;
 
   // Use SCTP authentication (RFC4895).
   bool sctp_authentication_;

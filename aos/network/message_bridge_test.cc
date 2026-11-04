@@ -1463,8 +1463,16 @@ TEST_P(MessageBridgeParameterizedTest, TooBigConnect) {
     });
 
     aos::TimerHandler *const send_big_message =
-        pi2_.client_event_loop_->AddTimer(
-            [&]() { ABSL_CHECK(client.Send(kConnectStream(), big_data, 0)); });
+        pi2_.client_event_loop_->AddTimer([&]() {
+          // With I-DATA, the send which starts the association fails if the
+          // handshake takes longer than the send timeout.  Try again once
+          // it's had time to come up.
+          if (!client.Send(kConnectStream(), big_data, 0)) {
+            send_big_message->Schedule(
+                pi2_.client_event_loop_->monotonic_now() +
+                chrono::milliseconds(100));
+          }
+        });
 
     pi2_.client_event_loop_->OnRun([this, send_big_message]() {
       send_big_message->Schedule(pi2_.client_event_loop_->monotonic_now() +

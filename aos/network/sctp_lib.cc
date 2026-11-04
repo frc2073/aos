@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <linux/sctp.h>
+#include <linux/sock_diag.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/ip.h>
@@ -60,9 +61,68 @@ ABSL_FLAG(
     "When using tcpdump, the `tos` field may show the least significant two "
     "bits set to something other than zero.");
 
+ABSL_FLAG(int32_t, sctp_partial_delivery_point, 64 * 1024,
+          "When I-DATA is in use, the number of bytes of a message which need "
+          "to have arrived before they are read out of the kernel and the "
+          "receive window is reopened.  0 waits for the kernel to run out of "
+          "receive window first.");
+
+ABSL_FLAG(aos::message_bridge::SctpIDataMode, sctp_idata,
+          aos::message_bridge::SctpIDataMode::kAuto,
+          "Whether to use I-DATA chunks (RFC 8260), which let a small message "
+          "get ahead of a large one partway through being sent.  'auto' uses "
+          "them when the kernel and the peer can, and DATA otherwise.  'idata' "
+          "dies if this end can't, and disconnects a peer which won't.  'data' "
+          "never uses them.");
+
+ABSL_FLAG(int32_t, sctp_large_message_size, 64 * 1024,
+          "Messages at least this many bytes are only sent if the send buffer "
+          "has room for them with some to spare.  Otherwise a large message "
+          "fills it up, and small high priority messages fail to send until "
+          "it drains.  0 sends everything the kernel accepts.");
+
 namespace aos::message_bridge {
 
+bool AbslParseFlag(std::string_view text, SctpIDataMode *mode,
+                   std::string *error) {
+  if (text == "auto") {
+    *mode = SctpIDataMode::kAuto;
+  } else if (text == "idata") {
+    *mode = SctpIDataMode::kIData;
+  } else if (text == "data") {
+    *mode = SctpIDataMode::kData;
+  } else {
+    *error = "must be auto, idata, or data";
+    return false;
+  }
+  return true;
+}
+
+std::string AbslUnparseFlag(SctpIDataMode mode) {
+  switch (mode) {
+    case SctpIDataMode::kAuto:
+      return "auto";
+    case SctpIDataMode::kIData:
+      return "idata";
+    case SctpIDataMode::kData:
+      return "data";
+  }
+  return "auto";
+}
+
 namespace {
+// Returns the stream a partial delivery event is for.  Headers from before
+// I-DATA (Linux 4.16) don't have it, and only DATA chunks are used then, where
+// the kernel leaves it at 0.
+uint16_t PartialDeliveryStream(const struct sctp_pdapi_event *event) {
+#ifdef SCTP_INTERLEAVING_SUPPORTED
+  return event->pdapi_stream;
+#else
+  (void)event;
+  return 0;
+#endif
+}
+
 const char *sac_state_tbl[] = {"COMMUNICATION_UP", "COMMUNICATION_LOST",
                                "RESTART", "SHUTDOWN_COMPLETE",
                                "CANT_START_ASSOCIATION"};
@@ -325,12 +385,71 @@ void SctpReadWrite::OpenSocket(const struct sockaddr_storage &sockaddr_local) {
     // However, Linux seems to interleave under memory pressure regardless of
     // this being enabled, so we have to handle it in the code anyways, so might
     // as well turn it on all the time.
-    // TODO(Brian): Change this to 2 once we have kernels that support it, and
-    // also address the TODO in ProcessNotification to match on all the
-    // necessary fields.
-    int interleaving = 1;
+    //
+    // Level 2 additionally lets fragments of messages on different streams be
+    // interleaved with each other, which is what we need to use I-DATA.  The
+    // kernel treats any nonzero value the same here; it's the
+    // SCTP_INTERLEAVING_SUPPORTED option below which selects I-DATA.
+    int interleaving = 2;
     ABSL_PCHECK(setsockopt(fd_, IPPROTO_SCTP, SCTP_FRAGMENT_INTERLEAVE,
                            &interleaving, sizeof(interleaving)) == 0);
+  }
+  interleaving_ = false;
+  const SctpIDataMode idata_mode = absl::GetFlag(FLAGS_sctp_idata);
+  // Says why I-DATA isn't available.  That's fatal if it was asked for.
+  const auto no_idata = [idata_mode](std::string_view why) {
+    if (idata_mode == SctpIDataMode::kIData) {
+      ABSL_LOG(FATAL) << "--sctp_idata=idata, but " << why;
+    }
+    ABSL_LOG_FIRST_N(WARNING, 1)
+        << "Using DATA chunks, since " << why
+        << ".  Large messages will hold up everything else while they are "
+           "sent.";
+  };
+  if (idata_mode != SctpIDataMode::kData) {
+#ifdef SCTP_INTERLEAVING_SUPPORTED
+    // Ask for I-DATA (RFC 8260) on new associations.  Without it, once SCTP
+    // starts sending a fragmented message nothing else can be sent until the
+    // whole message has been, regardless of stream priorities.  Both ends need
+    // this, otherwise the association falls back to DATA chunks.
+    struct sctp_assoc_value interleaving_supported;
+    memset(&interleaving_supported, 0, sizeof(interleaving_supported));
+    interleaving_supported.assoc_id = SCTP_FUTURE_ASSOC;
+    interleaving_supported.assoc_value = 1;
+    if (sctp_authentication_) {
+      // We only know how to authenticate DATA chunks.  With I-DATA, the kernel
+      // accepts data on an association with authentication turned on and then
+      // never sends it, so stick with DATA there as well.
+      no_idata("I-DATA doesn't work with SCTP authentication");
+    } else if (setsockopt(fd_, IPPROTO_SCTP, SCTP_INTERLEAVING_SUPPORTED,
+                          &interleaving_supported,
+                          sizeof(interleaving_supported)) == 0) {
+      interleaving_ = true;
+    } else if (errno == EPERM) {
+      // The kernel supports I-DATA, but it's turned off.
+      no_idata(
+          "I-DATA is turned off.  Do sysctl -w net.sctp.intl_enable=1 on both "
+          "ends to use it");
+    } else if (errno == ENOPROTOOPT) {
+      // The kernel predates I-DATA (Linux 4.16).
+      no_idata("this kernel is too old for I-DATA");
+    } else {
+      ABSL_PLOG(FATAL) << "Failed to enable SCTP_INTERLEAVING_SUPPORTED";
+    }
+#else
+    no_idata("this was built with headers too old for I-DATA");
+#endif
+  }
+  if (interleaving_) {
+    // With I-DATA, the first sendmsg on a new association waits for the
+    // handshake to finish for as long as SO_SNDTIMEO allows, even with
+    // MSG_DONTWAIT.  With a peer which isn't there, that's minutes, with
+    // everything on this thread stuck behind it.  Don't wait, the send then
+    // fails with ESRCH and the handshake carries on.  Everything else we do
+    // with this socket is non-blocking, so nothing else looks at this.
+    struct timeval send_timeout = {.tv_sec = 0, .tv_usec = 1};
+    ABSL_PCHECK(setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
+                           sizeof(send_timeout)) == 0);
   }
   {
     // Enable recvinfo when a packet arrives.
@@ -381,6 +500,26 @@ void SctpReadWrite::OpenSocket(const struct sockaddr_storage &sockaddr_local) {
   DoSetMaxSize();
 }
 
+void SctpReadWrite::CheckSendError(int error) const {
+  // ESRCH means the association died while the send buffer was full, or with
+  // I-DATA that the handshake for an association we just started hasn't
+  // finished.  It carries on without this message in that case.
+  //
+  // ENETUNREACH and EHOSTUNREACH mean there's no route to the peer right now,
+  // which happens when a cable gets unplugged.
+  if (error == EPIPE || error == EAGAIN || error == ESHUTDOWN ||
+      error == EINTR || error == ESRCH || error == ENETUNREACH ||
+      error == EHOSTUNREACH) {
+    if (ABSL_VLOG_IS_ON(1)) {
+      errno = error;
+      ABSL_PLOG(WARNING) << "sendmsg on sctp socket failed";
+    }
+    return;
+  }
+  errno = error;
+  ABSL_PLOG(FATAL) << "sendmsg on sctp socket failed";
+}
+
 bool SctpReadWrite::SendMessage(
     int stream, std::string_view data, int time_to_live,
     std::optional<struct sockaddr_storage> sockaddr_remote,
@@ -427,17 +566,27 @@ bool SctpReadWrite::SendMessage(
   sinfo->sinfo_assoc_id = snd_assoc_id;
   sinfo->sinfo_timetolive = time_to_live;
 
+  // Don't let a large message fill up the send buffer, see
+  // SendBufferHasRoomFor.  This fails the send the same way as the kernel's
+  // send buffer being full: the caller retries it later on a reliable channel,
+  // and drops it on an unreliable one.  last_send_failure() tells them apart.
+  last_send_failure_ = SendFailure::kNone;
+  const int32_t large_message_size =
+      absl::GetFlag(FLAGS_sctp_large_message_size);
+  if (large_message_size > 0 &&
+      data.size() >= static_cast<size_t>(large_message_size) &&
+      !SendBufferHasRoomFor(data.size())) {
+    last_send_failure_ = SendFailure::kNoRoomForLargeMessage;
+    return false;
+  }
+
   // And send.
   const ssize_t size = sendmsg(fd_, &outmsg, MSG_NOSIGNAL | MSG_DONTWAIT);
   if (size == -1) {
-    if (errno == EPIPE || errno == EAGAIN || errno == ESHUTDOWN ||
-        errno == EINTR) {
-      if (ABSL_VLOG_IS_ON(1)) {
-        ABSL_PLOG(WARNING) << "sendmsg on sctp socket failed";
-      }
-      return false;
+    if (errno == EAGAIN) {
+      last_send_failure_ = SendFailure::kSendBufferFull;
     }
-    ABSL_PLOG(FATAL) << "sendmsg on sctp socket failed";
+    CheckSendError(errno);
     return false;
   }
   ABSL_CHECK_EQ(static_cast<ssize_t>(data.size()), size);
@@ -445,10 +594,58 @@ bool SctpReadWrite::SendMessage(
   return true;
 }
 
+SctpReadWrite::AssociationChunks SctpReadWrite::GetAssociationChunks(
+    sctp_assoc_t assoc_id) const {
+  if (!interleaving_) {
+    return AssociationChunks::kData;
+  }
+#ifdef SCTP_INTERLEAVING_SUPPORTED
+  struct sctp_assoc_value value;
+  memset(&value, 0, sizeof(value));
+  value.assoc_id = assoc_id;
+  socklen_t value_size = sizeof(value);
+  // The association can be gone by the time we get its notification.
+  if (getsockopt(fd_, IPPROTO_SCTP, SCTP_INTERLEAVING_SUPPORTED, &value,
+                 &value_size) != 0) {
+    return AssociationChunks::kGone;
+  }
+  return value.assoc_value != 0 ? AssociationChunks::kIData
+                                : AssociationChunks::kData;
+#else
+  (void)assoc_id;
+  return AssociationChunks::kData;
+#endif
+}
+
+bool SctpReadWrite::SendBufferHasRoomFor(size_t size) const {
+  // The kernel doesn't say if it only fills in part of this.
+  uint32_t meminfo[SK_MEMINFO_VARS];
+  memset(meminfo, 0, sizeof(meminfo));
+  socklen_t meminfo_size = sizeof(meminfo);
+  if (getsockopt(fd_, SOL_SOCKET, SO_MEMINFO, meminfo, &meminfo_size) != 0) {
+    return true;
+  }
+  // The kernel accepts a message as long as the send buffer isn't full yet,
+  // however large the message is.  Anything sent after that fails until the
+  // buffer has drained, including small high priority messages.  So keep large
+  // messages away from the point where they would fill it.  Each chunk takes up
+  // to about twice its payload in kernel memory.
+  //
+  // By default, the send buffer is only just big enough for the largest message
+  // on its own, so allow some slack to not drop those because of a few small
+  // messages waiting for a SACK.  An empty queue is always good enough,
+  // otherwise a message which doesn't fit could never be sent.
+  const uint64_t queued = meminfo[SK_MEMINFO_WMEM_QUEUED];
+  const uint64_t send_buffer = meminfo[SK_MEMINFO_SNDBUF];
+  return queued == 0 || queued + 2 * size <= send_buffer + send_buffer / 8;
+}
+
 void SctpReadWrite::FreeMessage(aos::unique_c_ptr<Message> &&message) {
   message->must_be_returned_to_pool = false;
   if (use_pool_) {
     free_messages_.emplace_back(std::move(message));
+  } else {
+    message.reset();
   }
 }
 
@@ -594,16 +791,31 @@ aos::unique_c_ptr<Message> SctpReadWrite::ReadMessage() {
           << ": for " << result->header.rcvinfo.rcv_sid << ","
           << result->header.rcvinfo.rcv_ssn << ","
           << result->header.rcvinfo.rcv_assoc_id;
-      ABSL_CHECK_EQ(partial_message->header.rcvinfo.rcv_ppid,
-                    result->header.rcvinfo.rcv_ppid)
-          << ": for " << result->header.rcvinfo.rcv_sid << ","
-          << result->header.rcvinfo.rcv_ssn << ","
-          << result->header.rcvinfo.rcv_assoc_id;
+      // I-DATA only carries the PPID in the first fragment.  The kernel reports
+      // the fragment sequence number in its place for the others.
+      if (!interleaving_) {
+        ABSL_CHECK_EQ(partial_message->header.rcvinfo.rcv_ppid,
+                      result->header.rcvinfo.rcv_ppid)
+            << ": for " << result->header.rcvinfo.rcv_sid << ","
+            << result->header.rcvinfo.rcv_ssn << ","
+            << result->header.rcvinfo.rcv_assoc_id;
+      }
+
+      // Client sent too big a block of data, and it arrived in pieces which
+      // each fit.  Handle it the same way as when it arrives in one.
+      if (partial_message->size + result->size > max_read_size_) {
+        Abort(result->header.rcvinfo.rcv_assoc_id);
+        result->message_type = Message::kOverflow;
+        FreeMessage(std::move(*partial_message_iterator));
+        partial_messages_.erase(partial_message_iterator);
+
+        ABSL_VLOG(1) << "Assembled fragments overflowed buffer on stream "
+                     << result->header.rcvinfo.rcv_sid << ", disconnecting."
+                     << " Check for config mismatch or rogue device.";
+        return result;
+      }
 
       // Now copy the data over and update the size.
-      ABSL_CHECK_LE(partial_message->size + result->size, max_read_size_)
-          << ": Assembled fragments overflowed buffer on stream "
-          << result->header.rcvinfo.rcv_sid << ".";
       memcpy(partial_message->mutable_data() + partial_message->size,
              result->data(), result->size);
       ++partial_message->partial_deliveries;
@@ -726,18 +938,120 @@ void SctpReadWrite::DoSetMaxSize() {
 
   // The SO_RCVBUF option (also controlled by net.core.rmem_default) needs to be
   // decently large but the actual size can be measured by tuning.  The defaults
-  // should be fine.  If it isn't big enough, transmission will fail.
-  if (absl::GetFlag(FLAGS_rmem) > 0) {
-    size_t rmem = absl::GetFlag(FLAGS_rmem);
+  // are fine for small messages.
+  const int32_t rmem = absl::GetFlag(FLAGS_rmem);
+  if (rmem > 0) {
     ABSL_PCHECK(setsockopt(fd(), SOL_SOCKET, SO_RCVBUF, &rmem, sizeof(rmem)) ==
                 0);
   }
+
+  // The kernel clamps the request to net.core.rmem_max and then doubles it for
+  // bookkeeping.
+  int rcvbuf = 0;
+  socklen_t rcvbuf_len = sizeof(rcvbuf);
+  ABSL_PCHECK(getsockopt(fd(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, &rcvbuf_len) ==
+              0);
+  if (rmem > 0 && rcvbuf < 2 * static_cast<int64_t>(rmem)) {
+    ABSL_LOG_FIRST_N(WARNING, 1)
+        << "--rmem=" << rmem << " was clamped to SO_RCVBUF " << rcvbuf
+        << " by net.core.rmem_max (" << ReadRMemMax()
+        << ").  To increase it, do sysctl -w "
+           "net.core.rmem_max="
+        << rmem;
+  }
+
+  // A message that doesn't fit in the receive window makes SCTP wait for the
+  // delayed SACK timer (net.sctp.sack_timeout, 200 ms by default) before the
+  // sender may continue, for every such message.  Measured on Linux 6.12 and
+  // 6.18, messages stall once they are larger than about half of SO_RCVBUF as
+  // getsockopt reports it.
+  //
+  // With I-DATA and a partial delivery point, large messages are read out of
+  // the kernel as they arrive, so they fit regardless.  The window is then also
+  // what limits how much of a large message is queued in front of everything
+  // else at any point in time, so it should stay small.
+  const int32_t partial_delivery_point =
+      absl::GetFlag(FLAGS_sctp_partial_delivery_point);
+  bool partial_delivery = interleaving_ && partial_delivery_point > 0;
+  if (partial_delivery) {
+    // Hand over the start of a large message as soon as this much of it has
+    // arrived, rather than holding it all in the receive window until the end.
+    // With I-DATA, this doesn't get in the way of other streams.  The kernel
+    // refuses a point past half of the receive buffer, so this needs to happen
+    // after setting that.
+    if (setsockopt(fd(), IPPROTO_SCTP, SCTP_PARTIAL_DELIVERY_POINT,
+                   &partial_delivery_point,
+                   sizeof(partial_delivery_point)) != 0) {
+      ABSL_PCHECK(errno == EINVAL);
+      partial_delivery = false;
+    }
+    if (!partial_delivery || partial_delivery_point >= rcvbuf / 2) {
+      ABSL_LOG_FIRST_N(WARNING, 1)
+          << "--sctp_partial_delivery_point=" << partial_delivery_point
+          << " doesn't fit in the receive window of SO_RCVBUF " << rcvbuf
+          << ".  Large messages will stall until SCTP times out.";
+    }
+  }
+  if (!partial_delivery && max_read_size_ > static_cast<size_t>(rcvbuf) / 2 &&
+      max_read_size_ != rcvbuf_warned_size_) {
+    rcvbuf_warned_size_ = max_read_size_;
+    ABSL_LOG(WARNING) << "Messages up to " << max_read_size_
+                      << " bytes may arrive on socket " << fd()
+                      << ", but SO_RCVBUF is only " << rcvbuf
+                      << ".  SCTP will stall for the delayed SACK timeout "
+                         "on messages larger than about "
+                      << rcvbuf / 2
+                      << " bytes.  Pass --rmem=" << 2 * max_read_size_
+                      << " (and raise net.core.rmem_max to match) to avoid "
+                         "this.";
+  }
 }
 
-bool SctpReadWrite::ProcessNotification(const Message *message) {
+void SctpReadWrite::RefuseAssociation(sctp_assoc_t assoc_id) {
+  // Moving the association to a socket of its own takes everything the kernel
+  // has queued for it along, including anything which came in with the
+  // handshake, and its notifications from then on.  Closing that with a zero
+  // linger time aborts it.  None of this allocates, and there's nothing left to
+  // keep track of here.
+  sctp_peeloff_arg_t peeloff;
+  memset(&peeloff, 0, sizeof(peeloff));
+  peeloff.associd = assoc_id;
+  socklen_t size = sizeof(peeloff);
+  // This returns the new socket on success, as well as putting it in sd.
+  if (getsockopt(fd_, IPPROTO_SCTP, SCTP_SOCKOPT_PEELOFF, &peeloff, &size) <
+      0) {
+    // At least make it go away.  Anything it sent which is already queued
+    // still gets read here.
+    Abort(assoc_id);
+    return;
+  }
+  const struct linger linger = {.l_onoff = 1, .l_linger = 0};
+  ABSL_PCHECK(setsockopt(peeloff.sd, SOL_SOCKET, SO_LINGER, &linger,
+                         sizeof(linger)) == 0);
+  ABSL_PCHECK(close(peeloff.sd) == 0);
+}
+
+bool SctpReadWrite::ProcessNotification(Message *message) {
   const union sctp_notification *const snp =
       reinterpret_cast<const union sctp_notification *>(message->data());
   switch (snp->sn_header.sn_type) {
+    case SCTP_ASSOC_CHANGE: {
+      const struct sctp_assoc_change *const assoc_change =
+          &snp->sn_assoc_change;
+      // The peer decides too, so check what each association ended up with.
+      // Disconnect a peer which didn't agree to I-DATA, rather than letting it
+      // hold everything else up, and tell the caller instead of passing on that
+      // it came up.  A client keeps retrying on its connect timer.
+      if (assoc_change->sac_state == SCTP_COMM_UP &&
+          absl::GetFlag(FLAGS_sctp_idata) == SctpIDataMode::kIData &&
+          // One which is gone already has nothing to refuse.
+          GetAssociationChunks(assoc_change->sac_assoc_id) ==
+              AssociationChunks::kData) {
+        RefuseAssociation(assoc_change->sac_assoc_id);
+        message->message_type = Message::kIDataRefused;
+        return false;
+      }
+    } break;
     case SCTP_PARTIAL_DELIVERY_EVENT: {
       const struct sctp_pdapi_event *const partial_delivery =
           &snp->sn_pdapi_event;
@@ -745,19 +1059,56 @@ bool SctpReadWrite::ProcessNotification(const Message *message) {
           << ": Kernel's SCTP code is not a version we support";
       switch (partial_delivery->pdapi_indication) {
         case SCTP_PARTIAL_DELIVERY_ABORTED: {
-          const auto iterator = std::find_if(
-              partial_messages_.begin(), partial_messages_.end(),
-              [partial_delivery](const aos::unique_c_ptr<Message> &candidate) {
-                // TODO(Brian): Once we have new enough userpace headers, for
-                // kernels that support level-2 interleaving, we'll need to add
-                // this:
-                //   candidate->header.rcvinfo.rcv_sid ==
-                //     partial_delivery->pdapi_stream &&
-                //   candidate->header.rcvinfo.rcv_ssn ==
-                //     partial_delivery->pdapi_seq &&
-                return candidate->header.rcvinfo.rcv_assoc_id ==
-                       partial_delivery->pdapi_assoc_id;
-              });
+          // Asking for I-DATA on the socket doesn't mean the peer did too. This
+          // only happens on an abort, so the syscall to find out is rare.
+          const AssociationChunks association_chunks =
+              GetAssociationChunks(partial_delivery->pdapi_assoc_id);
+          if (association_chunks == AssociationChunks::kGone) {
+            // The association is gone, so none of its partial messages are
+            // ever going to finish.  Without knowing whether it used I-DATA we
+            // can't tell which one this is about, and it doesn't matter.
+            for (auto iterator = partial_messages_.begin();
+                 iterator != partial_messages_.end();) {
+              if (iterator->get()->header.rcvinfo.rcv_assoc_id ==
+                  partial_delivery->pdapi_assoc_id) {
+                FreeMessage(std::move(*iterator));
+                iterator = partial_messages_.erase(iterator);
+              } else {
+                ++iterator;
+              }
+            }
+            return true;
+          }
+          const bool association_interleaving =
+              association_chunks == AssociationChunks::kIData;
+          const auto iterator =
+              std::find_if(partial_messages_.begin(), partial_messages_.end(),
+                           [association_interleaving, partial_delivery](
+                               const aos::unique_c_ptr<Message> &candidate) {
+                             if (candidate->header.rcvinfo.rcv_assoc_id !=
+                                 partial_delivery->pdapi_assoc_id) {
+                               return false;
+                             }
+                             // With DATA chunks there's only one partial
+                             // message per association, and the kernel leaves
+                             // the stream and sequence number zeroed.  With
+                             // I-DATA, there's one per stream, since we don't
+                             // send unordered messages.  Don't look at
+                             // pdapi_seq, kernels report the newest message
+                             // they skipped there, not necessarily the one
+                             // which was aborted.
+                             return !association_interleaving ||
+                                    candidate->header.rcvinfo.rcv_sid ==
+                                        PartialDeliveryStream(partial_delivery);
+                           });
+          if (iterator == partial_messages_.end() && interleaving_) {
+            // The kernel aborts a message per stream as soon as it decided to
+            // start handing it over.  That can be before we read any of it.
+            ABSL_VLOG(1) << "Nothing to prune for "
+                         << PartialDeliveryStream(partial_delivery) << ","
+                         << partial_delivery->pdapi_assoc_id;
+            return true;
+          }
           ABSL_CHECK(iterator != partial_messages_.end())
               << ": Got out of sync with the kernel for "
               << partial_delivery->pdapi_assoc_id;

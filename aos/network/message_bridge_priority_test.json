@@ -150,6 +150,8 @@
       "name": "/test/low",
       "type": "aos.examples.Ping",
       "source_node": "pi1",
+      "read_method": "PIN",
+      "num_readers": 4,
       "destination_nodes": [
         {
           "name": "pi2",
@@ -164,6 +166,8 @@
       "name": "/test/high",
       "type": "aos.examples.Ping",
       "source_node": "pi1",
+      "read_method": "PIN",
+      "num_readers": 4,
       "destination_nodes": [
         {
           "name": "pi2",
@@ -173,6 +177,36 @@
         }
       ],
       "max_size": 2048
+    },
+    {
+      "name": "/test/sweep",
+      "type": "aos.TestMessage",
+      "source_node": "pi1",
+      "destination_nodes": [
+        {
+          "name": "pi2",
+          "priority": 100,
+          "timestamp_logger": "NOT_LOGGED"
+        }
+      ],
+      "frequency": 1000,
+      "max_size": 73728
+    },
+    {
+      "name": "/test/large",
+      "type": "aos.TestMessage",
+      "source_node": "pi1",
+      "read_method": "PIN",
+      "num_readers": 4,
+      "destination_nodes": [
+        {
+          "name": "pi2",
+          "priority": 100,
+          "timestamp_logger": "NOT_LOGGED"
+        }
+      ],
+      "frequency": 5,
+      "max_size": 1000000
     },
     {
       "name": "/pi2/stall",
