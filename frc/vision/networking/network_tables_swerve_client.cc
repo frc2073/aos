@@ -351,21 +351,6 @@ int Main() {
       event_loop.MakeFetcher<frc::vision::swerve_localizer::Status>(
           "/localizer");
 
-  // The localizer's tag counts are running totals since it started, so these
-  // turn them into counts since the previous packet. A total that goes down
-  // means the localizer restarted.
-  auto count_since_last_packet = [](std::optional<int64_t> *last_total,
-                                    int64_t total) -> int64_t {
-    int64_t count = 0;
-    if (last_total->has_value()) {
-      count = total < last_total->value() ? total : total - last_total->value();
-    }
-    *last_total = total;
-    return count;
-  };
-  std::optional<int64_t> last_accepted_total;
-  std::optional<int64_t> last_candidate_total;
-
   event_loop.MakeWatcher(
       "/localizer",
       [&](const frc::controls::LocalizerOutput &localizer_output) {
@@ -375,13 +360,8 @@ int Main() {
           return;
         }
 
-        // The first 5 doubles keep the original packet layout, so robot code
-        // that reads only those still works. After them:
-        //   5-7: the EKF's x, y and theta standard deviations.
-        //   8: tags accepted into the EKF since the previous packet.
-        //   9: tags seen since the previous packet, accepted or rejected.
-        // Each counts once per image it is in. Values that come from the
-        // localizer's status are NaN until it has sent one.
+        // x, y, theta, time, accepted count, x/y/theta stddevs, accepted
+        // count, seen count
         std::array<double, 10> pose_data;
 
         pose_data[0] = localizer_output.x() +
@@ -400,20 +380,21 @@ int Main() {
         pose_data[5] = std::numeric_limits<double>::quiet_NaN();
         pose_data[6] = std::numeric_limits<double>::quiet_NaN();
         pose_data[7] = std::numeric_limits<double>::quiet_NaN();
-        pose_data[8] = count_since_last_packet(
-            &last_accepted_total, localizer_output.image_accepted_count());
+        pose_data[8] = std::numeric_limits<double>::quiet_NaN();
         pose_data[9] = std::numeric_limits<double>::quiet_NaN();
 
         localizer_status_fetcher.Fetch();
         if (localizer_status_fetcher.get() != nullptr &&
             localizer_status_fetcher->has_statistics()) {
+          int64_t accepted_total = 0;
           int64_t candidate_total = 0;
           for (const auto *camera_statistics :
                *localizer_status_fetcher->statistics()) {
+            accepted_total += camera_statistics->total_accepted();
             candidate_total += camera_statistics->total_candidates();
           }
-          pose_data[9] =
-              count_since_last_packet(&last_candidate_total, candidate_total);
+          pose_data[8] = accepted_total;
+          pose_data[9] = candidate_total;
         }
         if (localizer_status_fetcher.get() != nullptr &&
             localizer_status_fetcher->has_ekf_covariance()) {
@@ -421,8 +402,10 @@ int Main() {
               frc::ToEigen<3, 3>(*localizer_status_fetcher->ekf_covariance());
           if (covariance.has_value()) {
             for (int i = 0; i < 3; ++i) {
-              pose_data[5 + i] =
-                  std::sqrt(std::max(0.0, covariance.value()(i, i)));
+              const double variance = covariance.value()(i, i);
+              if (std::isfinite(variance) && variance > 0.0) {
+                pose_data[5 + i] = std::sqrt(variance);
+              }
             }
           }
         }
