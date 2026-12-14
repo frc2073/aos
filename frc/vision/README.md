@@ -99,7 +99,7 @@ $ echo bot1 > /home/pi/bin/robotname   # team 1868's "bot1" entry
 ```
 
 6. To deploy code, run:
-   `bazel run -c opt --config=arm64 //frc/vision:download_stripped -- 10.TE.AM.101`
+   `./tools/bazel run -c opt --config=arm64 //frc/vision:download_stripped -- 10.TE.AM.101`
    for a team number `TEAM`.
 7. Once code is running, view the cameras in Foxglove. See [Viewing live
    camera feeds](#viewing-live-camera-feeds) below.
