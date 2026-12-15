@@ -360,9 +360,8 @@ int Main() {
           return;
         }
 
-        // x, y, theta, time, accepted count, x/y/theta stddevs, accepted
-        // count, seen count
-        std::array<double, 10> pose_data;
+        // x, y, theta, time, accepted count, x/y/theta stddevs, seen count
+        std::array<double, 9> pose_data;
 
         pose_data[0] = localizer_output.x() +
                        target_map_fetcher.constants().fieldlength() / 2.0;
@@ -381,20 +380,16 @@ int Main() {
         pose_data[6] = std::numeric_limits<double>::quiet_NaN();
         pose_data[7] = std::numeric_limits<double>::quiet_NaN();
         pose_data[8] = std::numeric_limits<double>::quiet_NaN();
-        pose_data[9] = std::numeric_limits<double>::quiet_NaN();
 
         localizer_status_fetcher.Fetch();
         if (localizer_status_fetcher.get() != nullptr &&
             localizer_status_fetcher->has_statistics()) {
-          int64_t accepted_total = 0;
           int64_t candidate_total = 0;
           for (const auto *camera_statistics :
                *localizer_status_fetcher->statistics()) {
-            accepted_total += camera_statistics->total_accepted();
             candidate_total += camera_statistics->total_candidates();
           }
-          pose_data[8] = accepted_total;
-          pose_data[9] = candidate_total;
+          pose_data[8] = candidate_total;
         }
         if (localizer_status_fetcher.get() != nullptr &&
             localizer_status_fetcher->has_ekf_covariance()) {
