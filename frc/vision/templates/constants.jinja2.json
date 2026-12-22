@@ -93,6 +93,23 @@
       }
     },
     {
+      "team": 2073,
+      "robot_name": "alphabot",
+      "data": {
+        "calibration": [
+          {% include 'frc/vision/constants/calibration_tef_dodo7_cam-left.json' %},
+          {% include 'frc/vision/constants/calibration_tef_dodo7_cam-center.json' %},
+          {% include 'frc/vision/constants/calibration_tef_dodo7_cam-right.json' %},
+          {% include 'frc/vision/constants/calibration_tef_dodo7_cam-spare1.json' %}
+        ],
+        "default_camera_stream_settings": {
+          "image_width": 1280,
+          "image_height": 800,
+	  "gain": 40
+        }
+      }
+    },
+    {
       "team": 9990,
       "robot_name": "dodo7",
       "data": {
@@ -103,7 +120,8 @@
         ],
         "default_camera_stream_settings": {
           "image_width": 1280,
-          "image_height": 800
+          "image_height": 800,
+	  "gain": 40
         }
       }
     }

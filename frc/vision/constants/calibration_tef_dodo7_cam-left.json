@@ -1,7 +1,7 @@
 {
   "node_name": "orin",
   "camera_number": 0,
-  "team_number": 9990,
+  "team_number": 2073,
   "intrinsics": [
     744.2886,
     0,
@@ -53,6 +53,5 @@
     0
    ],
  "camera_id": "10-99",
- "camera_number": 0,
  "reprojection_error": 0.26500526
 }
