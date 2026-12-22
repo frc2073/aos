@@ -6,8 +6,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <cmath>
 #include <condition_variable>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -29,7 +31,9 @@
 #include "frc/input/joystick_state_static.h"
 #include "frc/input/robot_state_static.h"
 #include "frc/kinematics/ChassisSpeeds.h"
+#include "frc/math/flatbuffers_matrix.h"
 #include "frc/vision/chassis_speeds_static.h"
+#include "frc/vision/field_map/status_generated.h"
 #include "frc/vision/field_map/udp_status_static.h"
 #include "frc/vision/game_piece_locations_static.h"
 #include "frc/vision/pose2d_static.h"
@@ -343,6 +347,10 @@ int Main() {
                                        absl::GetFlag(FLAGS_pose_port));
   size_t send_failure_count = 0;
 
+  aos::Fetcher<frc::vision::swerve_localizer::Status> localizer_status_fetcher =
+      event_loop.MakeFetcher<frc::vision::swerve_localizer::Status>(
+          "/localizer");
+
   event_loop.MakeWatcher(
       "/localizer",
       [&](const frc::controls::LocalizerOutput &localizer_output) {
@@ -352,7 +360,8 @@ int Main() {
           return;
         }
 
-        std::array<double, 5> pose_data;
+        // x, y, theta, time, accepted count, x/y/theta stddevs, seen count
+        std::array<double, 9> pose_data;
 
         pose_data[0] = localizer_output.x() +
                        target_map_fetcher.constants().fieldlength() / 2.0;
@@ -366,6 +375,35 @@ int Main() {
             offset.value();
 
         pose_data[4] = localizer_output.image_accepted_count();
+
+        pose_data[5] = std::numeric_limits<double>::quiet_NaN();
+        pose_data[6] = std::numeric_limits<double>::quiet_NaN();
+        pose_data[7] = std::numeric_limits<double>::quiet_NaN();
+        pose_data[8] = std::numeric_limits<double>::quiet_NaN();
+
+        localizer_status_fetcher.Fetch();
+        if (localizer_status_fetcher.get() != nullptr &&
+            localizer_status_fetcher->has_statistics()) {
+          int64_t candidate_total = 0;
+          for (const auto *camera_statistics :
+               *localizer_status_fetcher->statistics()) {
+            candidate_total += camera_statistics->total_candidates();
+          }
+          pose_data[8] = candidate_total;
+        }
+        if (localizer_status_fetcher.get() != nullptr &&
+            localizer_status_fetcher->has_ekf_covariance()) {
+          auto covariance =
+              frc::ToEigen<3, 3>(*localizer_status_fetcher->ekf_covariance());
+          if (covariance.has_value()) {
+            for (int i = 0; i < 3; ++i) {
+              const double variance = covariance.value()(i, i);
+              if (std::isfinite(variance) && variance > 0.0) {
+                pose_data[5 + i] = std::sqrt(variance);
+              }
+            }
+          }
+        }
 
         if (pose_socket.Send(reinterpret_cast<char *>(pose_data.data()),
                              pose_data.size() * sizeof(double)) !=
