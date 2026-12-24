@@ -41,6 +41,8 @@ flatbuffer_ts_library(
         "frc/vision/calibration/transformation-matrix.ts",
         "frc/vision/calibration/camera-calibration.ts",
         "frc/vision/calibration/calibration-data.ts",
+        "frc/vision/calibration/camera-intrinsics.ts",
+        "frc/vision/calibration/camera-placement.ts",
     ],
     visibility = ["//visibility:public"],
 )
@@ -106,6 +108,24 @@ aos_downloader_dir(
     visibility = ["//visibility:public"],
 )
 
+# Per-camera intrinsics, in constants/intrinsics/<team>/<serial>.json.
+# vision_constants_sender looks these up at runtime for cameras listed by
+# placement, in the subdirectory for the robot's team.
+INTRINSICS_FILES = glob(
+    ["constants/intrinsics/*/*.json"],
+    allow_empty = True,
+)
+
+INTRINSICS_TEAMS = sorted({f.split("/")[2]: None for f in INTRINSICS_FILES}.keys())
+
+# The downloader flattens each aos_downloader_dir into a single directory, so
+# make one per team to keep the <team>/ subdirectories on the robot.
+[aos_downloader_dir(
+    name = "intrinsics_files_" + team,
+    srcs = [f for f in INTRINSICS_FILES if f.split("/")[2] == team],
+    dir = "intrinsics/" + team,
+) for team in INTRINSICS_TEAMS]
+
 robot_downloader(
     binaries = [
         "//frc/vision/detection:yolo",
@@ -144,7 +164,7 @@ robot_downloader(
     dirs = [
         ":base_intrinsics_files",
         "//frc/vision/field_map/www:www_files",
-    ],
+    ] + [":intrinsics_files_" + team for team in INTRINSICS_TEAMS],
     target_compatible_with = [
         "@platforms//cpu:arm64",
         "@platforms//os:linux",
@@ -187,18 +207,25 @@ static_flatbuffer(
     ],
 )
 
+# Camera placements, in constants/placements/<team>/<name>.json.
+PLACEMENT_FILES = glob(
+    ["constants/placements/*/*.json"],
+    allow_empty = True,
+)
+
 jinja2_template(
     name = "constants_unvalidated.json",
     src = "templates/constants.jinja2.json",
     includes = glob([
         "constants/*.json",
-    ]),
+    ]) + PLACEMENT_FILES,
 )
 
 camera_constants_json(
     name = "camera_constants_json",
     src = ":constants_unvalidated.json",
     out = "constants.json",
+    team_files = INTRINSICS_FILES + PLACEMENT_FILES,
 )
 
 static_flatbuffer(

@@ -365,6 +365,21 @@ robot needs an entry before anything that uses calibrations will run, so set
 one up with a base calibration first, and replace it with real intrinsics and
 extrinsics as you calibrate (see below).
 
+There are two ways to list a robot's cameras:
+
+- **`placement` (preferred for new robots):** keep the extrinsics and camera
+  number in [`constants/placements/<team>/`](constants/placements/README.md),
+  and the intrinsics in
+  [`constants/intrinsics/<team>/`](constants/intrinsics/README.md), in a file
+  named after each camera's USB serial number.
+  `vision_constants_sender` matches the two at startup by reading the serial of
+  the camera on each port. A camera with no intrinsics file gets default
+  intrinsics for an ideal camera, so a new robot only needs placements to come
+  up, and swapping a camera needs no constants change at all.
+- **`calibration` (legacy):** one file per camera holding both intrinsics and
+  extrinsics, as described in the steps below. Existing robots still work this
+  way, and a robot can mix both while it migrates.
+
 1. Make a base calibration file for each of the four cameras in
    `frc/vision/constants/`. The applications look up a camera's calibration by
    `node_name` (`orin`) and `camera_number` (`0`-`3`, matching `/camera0` to

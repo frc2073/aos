@@ -9,6 +9,12 @@ table CameraConstants {
   // If we ever encounter a use-case for having multiple different types of
   // cameras plugged in, we can add camera-specific settings as well.
   default_camera_stream_settings:CameraStreamSettings (id: 1);
+  // Camera placements (extrinsics + camera number).  vision_constants_sender
+  // resolves each of these into an entry in `calibration` before publishing,
+  // using the intrinsics for the serial number of the camera found on that
+  // port.  This field is only set in constants.json: the published /constants
+  // message has it cleared, so consumers should read `calibration`.
+  placement:[frc.vision.calibration.CameraPlacement] (id: 2);
 }
 
 root_type CameraConstants;

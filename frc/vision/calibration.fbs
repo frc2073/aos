@@ -54,6 +54,40 @@ table CameraCalibration {
 
   // The reprojection error associated with the camera calibration.
   reprojection_error:float (id: 9);
+
+  // USB serial number of the camera this calibration was resolved for.  Only
+  // filled out for calibrations built from a CameraPlacement at runtime, where
+  // it is empty if no serial could be read from the camera.
+  camera_serial:string (id: 10);
+}
+
+// Where a camera is mounted on a robot: the extrinsics plus the camera number.
+// The camera number determines which port the camera must be plugged into
+// (and so which /cameraN channels it publishes on).  See
+// frc/vision/constants/placements/README.md.
+table CameraPlacement {
+  // The name of the compute node the camera is plugged into.  Defaults to the
+  // node running vision_constants_sender when empty.
+  node_name:string (id: 0);
+  // The team number of the robot this placement applies to.
+  team_number:int (id: 1);
+  // The camera number (N in /cameraN).
+  camera_number:int (id: 2);
+  // Same meaning as CameraCalibration.fixed_extrinsics.
+  fixed_extrinsics:TransformationMatrix (id: 3);
+  // Same meaning as CameraCalibration.turret_extrinsics.
+  turret_extrinsics:TransformationMatrix (id: 4);
+}
+
+// Intrinsics for a single physical camera, identified by the USB serial
+// number in the file name.  See frc/vision/constants/intrinsics/README.md.
+table CameraIntrinsics {
+  // Same meanings as the matching fields in CameraCalibration.
+  intrinsics:[float] (id: 0);
+  dist_coeffs:[float] (id: 1);
+  calibration_timestamp:int64 (id: 2);
+  camera_id:string (id: 3);
+  reprojection_error:float (id: 4);
 }
 
 // Calibration information for all the cameras we know about.

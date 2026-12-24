@@ -181,11 +181,14 @@ cc_binary(
     srcs = ["camera_constants_formatter.cc"],
     visibility = ["//visibility:public"],
     deps = [
+        ":camera_constants_resolver",
         "//aos:init",
         "//aos:json_to_flatbuffer",
+        "//aos/util:file",
         "//frc/vision:camera_constants_list_fbs",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -230,5 +233,37 @@ cc_binary(
         "//frc/vision/util:vision_util_lib",
         "//third_party:opencv",
         "@eigen",
+    ],
+)
+
+cc_library(
+    name = "camera_constants_resolver",
+    srcs = ["camera_constants_resolver.cc"],
+    hdrs = ["camera_constants_resolver.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//aos:flatbuffer_merge",
+        "//aos:flatbuffers",
+        "//aos:json_to_flatbuffer",
+        "//aos/util:file",
+        "//frc/vision:calibration_fbs",
+        "//frc/vision:camera_constants_fbs",
+        "//frc/vision:camera_constants_list_fbs",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "camera_constants_resolver_test",
+    srcs = ["camera_constants_resolver_test.cc"],
+    deps = [
+        ":camera_constants_resolver",
+        "//aos:json_to_flatbuffer",
+        "//aos/testing:googletest",
+        "//aos/testing:tmpdir",
+        "//aos/util:file",
+        "@com_google_absl//absl/strings",
     ],
 )

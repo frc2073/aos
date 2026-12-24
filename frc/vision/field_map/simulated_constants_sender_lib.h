@@ -3,7 +3,11 @@
 
 #include <string_view>
 
+#include "absl/log/absl_check.h"
+
 #include "aos/events/simulated_event_loop.h"
+#include "aos/json_to_flatbuffer.h"
+#include "frc/vision/calibration/camera_constants_resolver.h"
 #include "frc/vision/camera_constants_generated.h"
 #include "frc/vision/camera_constants_list_generated.h"
 #include "frc/vision/field_map/field_map_constants_sender_lib.h"
@@ -18,9 +22,24 @@ class SimulatedConstantsSender {
     for (const aos::Node *node : factory->nodes()) {
       std::unique_ptr<aos::EventLoop> event_loop =
           factory->MakeEventLoop("constants_sender", node);
-      frc::constants::NameConstantSender<CameraConstants, CameraConstantsList>
-          sender(event_loop.get(), constants_path, team, robot_name,
-                 "/constants");
+      const aos::FlatbufferDetachedBuffer<CameraConstantsList> list =
+          aos::JsonFileToFlatbuffer<CameraConstantsList>(constants_path);
+      const TeamAndCameraConstants *robot_constants =
+          FindRobotCameraConstants(list.message(), team, robot_name);
+      ABSL_CHECK(robot_constants != nullptr && robot_constants->has_data())
+          << ": There was no match for team " << team << " robot "
+          << robot_name << " in " << constants_path;
+      // There are no cameras plugged in during simulation, so cameras listed
+      // by placement get the default intrinsics.
+      const aos::FlatbufferDetachedBuffer<CameraConstants> resolved =
+          ResolveCameraConstants(
+              *robot_constants->data(),
+              node != nullptr ? node->name()->string_view() : "",
+              [](int) { return std::nullopt; },
+              [](std::string_view) { return std::nullopt; });
+      aos::Sender<CameraConstants> sender =
+          event_loop->MakeSender<CameraConstants>("/constants");
+      sender.CheckOk(sender.Send(resolved));
     }
   }
 };

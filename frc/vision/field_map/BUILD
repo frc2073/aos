@@ -186,10 +186,13 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":field_map_constants_sender_lib",
+        "//aos:json_to_flatbuffer",
         "//aos/events:simulated_event_loop",
         "//frc/vision:camera_constants_fbs",
         "//frc/vision:camera_constants_list_fbs",
         "//frc/vision:field_map_fbs",
+        "//frc/vision/calibration:camera_constants_resolver",
+        "@com_google_absl//absl/log:absl_check",
     ],
 )
 
