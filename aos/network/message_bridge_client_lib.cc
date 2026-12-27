@@ -140,6 +140,9 @@ SctpClientConnection::SctpClientConnection(
   size_t max_write_size =
       std::max(kHeaderSizeOverhead(), connect_message_.span().size());
   size_t max_read_size = 0u;
+  // Less than any MTU we run on can hold.
+  constexpr size_t kMinFragmentedSize = 1024;
+  size_t receiving_channels = 0u;
 
   for (const Channel *channel : *event_loop_->configuration()->channels()) {
     ABSL_CHECK(channel->has_source_node());
@@ -151,6 +154,10 @@ SctpClientConnection::SctpClientConnection(
       max_read_size = std::max(
           static_cast<size_t>(channel->max_size() + kHeaderSizeOverhead()),
           max_read_size);
+      // Only messages which get fragmented can be delivered in pieces.
+      if (channel->max_size() + kHeaderSizeOverhead() > kMinFragmentedSize) {
+        ++receiving_channels;
+      }
     }
   }
 
@@ -164,10 +171,11 @@ SctpClientConnection::SctpClientConnection(
   client_.SetMaxReadSize(max_read_size);
   client_.SetMaxWriteSize(max_write_size);
 
-  // 1 client talks to 1 server.  With interleaving support 1 turned on, we'll
-  // at most see 1 partial message, and 1 incoming part, for a total of 2
-  // messages in flight.
-  client_.SetPoolSize(2u);
+  // 1 client talks to 1 server.  With DATA chunks, we'll at most see 1 partial
+  // message, and 1 incoming part, for a total of 2 messages in flight.  With
+  // I-DATA, each stream which can have fragmented messages can have its own
+  // partial message.
+  client_.SetPoolSize(client_.interleaving() ? receiving_channels + 1u : 2u);
 
   event_loop_->aio()->OnReadable(client_.fd(), [this]() { MessageReceived(); });
 }
@@ -227,6 +235,9 @@ void SctpClientConnection::MessageReceived() {
     case Message::kOverflow:
       NodeDisconnected();
       break;
+    case Message::kIDataRefused:
+      // Never connected, so the connect timer tries again.
+      break;
   }
   client_.FreeMessage(std::move(message));
 }
@@ -243,17 +254,23 @@ void SctpClientConnection::SendConnect() {
     return;
   }
   // Try to send the connect message.  If that fails, retry.
-  if (client_.Send(kConnectStream(),
-                   std::string_view(reinterpret_cast<const char *>(
-                                        connect_message_.span().data()),
-                                    connect_message_.span().size()),
-                   0)) {
+  SendConnectMessage();
+}
+
+void SctpClientConnection::SendConnectMessage() {
+  connect_message_pending_ = !client_.Send(
+      kConnectStream(),
+      std::string_view(
+          reinterpret_cast<const char *>(connect_message_.span().data()),
+          connect_message_.span().size()),
+      0);
+  if (connect_message_pending_) {
+    ABSL_VLOG(1) << "Connect to " << remote_node_->hostname()->string_view()
+                 << " port " << remote_node_->port() << " failed.";
+  } else {
     ABSL_VLOG(1) << "Sending connect to "
                  << remote_node_->hostname()->string_view() << " port "
                  << remote_node_->port() << " succeeded.";
-  } else {
-    ABSL_VLOG(1) << "Connect to " << remote_node_->hostname()->string_view()
-                 << " port " << remote_node_->port() << " failed.";
   }
 }
 
@@ -267,6 +284,14 @@ void SctpClientConnection::NodeConnected(sctp_assoc_t assoc_id) {
 
   client_status_->Connect(
       client_index_, SctpAssociation{.fd = client_.fd(), .assoc_id = assoc_id});
+
+  // With I-DATA, the send which starts the association fails without queueing
+  // anything if the handshake takes longer than the send timeout.  The
+  // association still comes up, and the server won't talk to us until it hears
+  // this.  SendConnect would treat the silence as a dead connection.
+  if (connect_message_pending_) {
+    SendConnectMessage();
+  }
 }
 
 void SctpClientConnection::NodeDisconnected() {

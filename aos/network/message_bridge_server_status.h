@@ -106,6 +106,11 @@ class MessageBridgeServerStatus {
   void AddSentPacket(int node_index, const aos::Channel *channel);
   void AddDroppedPacket(int node_index, const aos::Channel *channel);
   void AddPacketRetry(int node_index, const aos::Channel *channel);
+  // Counts a message which didn't get sent because the send buffer was full.
+  void AddSendBufferFull(int node_index, const aos::Channel *channel);
+  // Counts a large message which didn't get sent because the send buffer didn't
+  // have enough room to spare for it.
+  void AddNoRoomForLargeMessage(int node_index, const aos::Channel *channel);
 
   // Returns the ServerConnection message which is updated by the server.
   ServerConnection *FindServerConnection(std::string_view node_name);

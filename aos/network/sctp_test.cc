@@ -90,6 +90,8 @@ class SctpReceiver {
         break;
       case Message::kOverflow:
         ABSL_LOG(FATAL) << "Overflow";
+      case Message::kIDataRefused:
+        ABSL_LOG(FATAL) << "I-DATA refused";
     }
     receiver_.FreeMessage(std::move(message));
   }

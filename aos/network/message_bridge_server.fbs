@@ -15,6 +15,13 @@ table ServerChannelStatistics {
   dropped_packets:uint (id: 2);
   // Count of the total number of retries attempted on this channel.
   retry_count:uint (id: 3);
+  // Messages which didn't get sent (and were then retried or dropped) because
+  // the kernel's send buffer was full.
+  send_buffer_full:uint (id: 4);
+  // Large messages which didn't get sent (and were then retried or dropped)
+  // because the kernel's send buffer didn't have enough room to spare for them.
+  // See --sctp_large_message_size.
+  no_room_for_large_message:uint (id: 5);
 }
 
 // What the kernel knows about an SCTP association, sampled when the statistics
@@ -106,6 +113,10 @@ table ServerConnection {
 
   // The SCTP association to the client, while connected.
   sctp:SctpAssociationStatistics (id: 12);
+
+  // Totals of send_buffer_full and no_room_for_large_message on all channels.
+  send_buffer_full:uint (id: 13);
+  no_room_for_large_message:uint (id: 14);
 }
 
 // Statistics for all connections to all the clients.
