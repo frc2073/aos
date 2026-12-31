@@ -335,6 +335,7 @@
       "name": "/aos",
       "type": "aos.util.FilesystemStatus",
       "source_node": "orin",
+      "max_size": 4096,
       "frequency": 1
     },
     {
