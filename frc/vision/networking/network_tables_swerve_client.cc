@@ -13,9 +13,9 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include "Eigen/Dense"
-#include "Eigen/Geometry"
 #include "absl/flags/flag.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -178,10 +178,7 @@ class CoralForwarder {
         target_map_fetcher_(target_map_fetcher),
         udp_server_(ResolveHostname(absl::GetFlag(FLAGS_server),
                                     absl::GetFlag(FLAGS_game_piece_port))),
-        game_piece_socket_(udp_server_, absl::GetFlag(FLAGS_game_piece_port)),
-        localizer_output_fetcher_(
-            event_loop_->MakeFetcher<frc::controls::LocalizerOutput>(
-                "/localizer")) {
+        game_piece_socket_(udp_server_, absl::GetFlag(FLAGS_game_piece_port)) {
     event_loop_->MakeWatcher(
         "/camera1/coral",
         [this](const frc::vision::GamePieceLocations &locations) {
@@ -202,71 +199,34 @@ class CoralForwarder {
       return;
     }
 
-    localizer_output_fetcher_.Fetch();
-    if (localizer_output_fetcher_.get() == nullptr) {
-      return;
-    }
-
     if (!locations.has_locations()) return;
 
-    const double x = localizer_output_fetcher_->x();
-    const double y = localizer_output_fetcher_->y();
-    const double theta = localizer_output_fetcher_->theta();
+    // time, count, then for each piece: class_id, confidence, x, y, width,
+    // height
+    std::vector<double> game_piece_data;
+    game_piece_data.reserve(2 + 6 * locations.locations()->size());
+    game_piece_data.push_back(static_cast<double>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            event_loop_->context().realtime_event_time.time_since_epoch())
+            .count() +
+        offset.value()));
+    game_piece_data.push_back(locations.locations()->size());
 
-    const Eigen::Affine3d robot_to_field =
-        Eigen::Translation3d(Eigen::Vector3d(x, y, 0.0)) *
-        Eigen::AngleAxisd(theta, Eigen::Vector3d::UnitZ());
-
-    const Eigen::Vector3d intake =
-        robot_to_field * Eigen::Vector3d(-1.0, 0.0, 0.0);
-
-    // 1: pick the best one.
-    //
-    // 2: Pack it and ship it.
-
-    // confidence, x, y, width, height, time
-    std::array<double, 6> game_piece_data{
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        static_cast<double>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                event_loop_->context().realtime_event_time.time_since_epoch())
-                .count() +
-            offset.value())};
-
-    if (locations.locations()->size() > 0) {
-      const frc::vision::GamePieceLocation *best_location = nullptr;
-      for (const frc::vision::GamePieceLocation *location :
-           *locations.locations()) {
-        if (best_location == nullptr) {
-          best_location = location;
-          continue;
-        }
-
-        if (std::hypot(best_location->x() - intake.x(),
-                       best_location->y() - intake.y()) >
-            std::hypot(location->x() - intake.x(),
-                       location->y() - intake.y())) {
-          best_location = location;
-        }
-      }
-
-      game_piece_data[0] = best_location->confidence();
-      game_piece_data[1] = best_location->x() +
-                           target_map_fetcher_->constants().fieldlength() / 2.0;
-      game_piece_data[2] = best_location->y() +
-                           target_map_fetcher_->constants().fieldwidth() / 2.0;
-      game_piece_data[3] = best_location->width();
-      game_piece_data[4] = best_location->height();
+    for (const frc::vision::GamePieceLocation *location :
+         *locations.locations()) {
+      game_piece_data.push_back(location->class_id());
+      game_piece_data.push_back(location->confidence());
+      game_piece_data.push_back(
+          location->x() + target_map_fetcher_->constants().fieldlength() / 2.0);
+      game_piece_data.push_back(
+          location->y() + target_map_fetcher_->constants().fieldwidth() / 2.0);
+      game_piece_data.push_back(location->width());
+      game_piece_data.push_back(location->height());
     }
 
+    const int size = game_piece_data.size() * sizeof(double);
     if (game_piece_socket_.Send(
-            reinterpret_cast<char *>(game_piece_data.data()),
-            game_piece_data.size() * sizeof(double)) !=
-        game_piece_data.size() * sizeof(double)) {
+            reinterpret_cast<char *>(game_piece_data.data()), size) != size) {
       ++send_failure_count_;
       ABSL_VLOG(1) << "Send failure";
     }
@@ -278,8 +238,6 @@ class CoralForwarder {
 
   std::string udp_server_;
   aos::events::TXUdpSocket game_piece_socket_;
-
-  aos::Fetcher<frc::controls::LocalizerOutput> localizer_output_fetcher_;
 
   size_t send_failure_count_ = 0;
 };
