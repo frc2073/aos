@@ -224,10 +224,9 @@ class CoralForwarder {
       game_piece_data.push_back(location->height());
     }
 
+    const int size = game_piece_data.size() * sizeof(double);
     if (game_piece_socket_.Send(
-            reinterpret_cast<char *>(game_piece_data.data()),
-            game_piece_data.size() * sizeof(double)) !=
-        game_piece_data.size() * sizeof(double)) {
+            reinterpret_cast<char *>(game_piece_data.data()), size) != size) {
       ++send_failure_count_;
       ABSL_VLOG(1) << "Send failure";
     }
