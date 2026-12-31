@@ -162,7 +162,7 @@ All messages are packed arrays of little-endian doubles:
 | ---- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 4647 | roboRIO → Orin | Drivetrain pose x, y, theta, chassis speeds vx, vy, omega, and the timestamp in FPGA time (seconds)                                                          |
 | 4648 | Orin → roboRIO | Localizer pose x, y, theta (meters and radians, field coordinates), the timestamp (microseconds), and the number of camera images the localizer has accepted |
-| 4649 | Orin → roboRIO | The closest game piece detection: confidence, x, y, width, height, and the timestamp (microseconds)                                                          |
+| 4649 | Orin → roboRIO | Every game piece detection: the timestamp (microseconds), the count, then class_id, confidence, x, y, width, height for each piece                           |
 
 The roboRIO code sends its drivetrain state to the Orin's IP address
 (`10.TE.AM.101`). The Orin sends back to the hostname `roborio`, which
