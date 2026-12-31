@@ -45,6 +45,10 @@ class SctpServer {
     return sctp_.SendMessage(stream, data, time_to_live, std::nullopt,
                              snd_assoc_id);
   }
+  // Why the last Send failed, as far as it's to do with the send buffer.
+  SctpReadWrite::SendFailure last_send_failure() const {
+    return sctp_.last_send_failure();
+  }
 
   // Aborts a connection.  Returns true on success.
   bool Abort(sctp_assoc_t snd_assoc_id) { return sctp_.Abort(snd_assoc_id); }

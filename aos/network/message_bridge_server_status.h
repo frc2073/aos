@@ -4,11 +4,13 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "aos/events/event_loop.h"
 #include "aos/network/message_bridge_client_generated.h"
 #include "aos/network/message_bridge_server_generated.h"
+#include "aos/network/sctp_statistics.h"
 #include "aos/network/timestamp_filter.h"
 #include "aos/network/timestamp_generated.h"
 #include "aos/time/time.h"
@@ -40,6 +42,8 @@ class MessageBridgeServerStatus {
     // std::vector).
     std::vector<flatbuffers::Offset<ServerChannelStatistics>>
         channel_offsets_buffer;
+    // The association the node is connected on.
+    std::optional<SctpAssociation> association;
     // Fetcher to retrieve timestamps for the connection to the other node,
     // for feeding the timestamp filter.
     aos::Fetcher<Timestamp> timestamp_fetcher;
@@ -73,7 +77,10 @@ class MessageBridgeServerStatus {
   // Clears the boot UUID for the provided node.
   void ClearBootUUID(int node_index);
 
-  void Connect(int node_index, monotonic_clock::time_point monotonic_now);
+  // Connects the node.  The statistics include what the kernel knows about
+  // the association, if there is one (there isn't in simulation).
+  void Connect(int node_index, monotonic_clock::time_point monotonic_now,
+               std::optional<SctpAssociation> association = std::nullopt);
   void Disconnect(int node_index);
 
   // Returns the boot UUID for a node, or nullopt if there isn't one.
@@ -99,6 +106,11 @@ class MessageBridgeServerStatus {
   void AddSentPacket(int node_index, const aos::Channel *channel);
   void AddDroppedPacket(int node_index, const aos::Channel *channel);
   void AddPacketRetry(int node_index, const aos::Channel *channel);
+  // Counts a message which didn't get sent because the send buffer was full.
+  void AddSendBufferFull(int node_index, const aos::Channel *channel);
+  // Counts a large message which didn't get sent because the send buffer didn't
+  // have enough room to spare for it.
+  void AddNoRoomForLargeMessage(int node_index, const aos::Channel *channel);
 
   // Returns the ServerConnection message which is updated by the server.
   ServerConnection *FindServerConnection(std::string_view node_name);
@@ -118,6 +130,9 @@ class MessageBridgeServerStatus {
   // Increments the invalid connection count overall, and per node if we know
   // which node (ie, node is not nullptr).
   void MaybeIncrementInvalidConnectionCount(const Node *node);
+
+  // Returns an upper bound on the size of any statistics message this sends.
+  size_t MaxStatisticsSize() const;
 
  private:
   static constexpr std::chrono::nanoseconds kStatisticsPeriod =

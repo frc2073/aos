@@ -96,6 +96,10 @@ class SctpClientConnection {
                              kReconnectTimeout);
   }
 
+  // Tries to send connect_message_, and records in connect_message_pending_
+  // whether it still needs to go out.
+  void SendConnectMessage();
+
   // Sends out as many queued timestamps as we have and can send.
   void SendTimestamps();
 
@@ -125,6 +129,7 @@ class SctpClientConnection {
 
   // Timer which fires to handle reconnections.
   aos::TimerHandler *connect_timer_;
+  bool connect_message_pending_ = false;
 
   // Timer which fires to handle resending timestamps.
   aos::TimerHandler *timestamp_retry_buffer_;

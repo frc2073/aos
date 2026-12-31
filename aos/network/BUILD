@@ -1,5 +1,6 @@
 load("@aos//aos/flatbuffers:cc.bzl", "flatbuffer_cc_library")
 load("@aos//aos/flatbuffers:ts.bzl", "flatbuffer_ts_library")
+load("@ci_configure//:ci.bzl", "RUNNING_IN_CI")
 load("@com_github_grpc_grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
 load("@com_google_protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
@@ -92,6 +93,7 @@ flatbuffer_ts_library(
         "aos/message-bridge/server-connection.ts",
         "aos/message-bridge/server-statistics.ts",
         "aos/message-bridge/server-channel-statistics.ts",
+        "aos/message-bridge/sctp-association-statistics.ts",
         "aos/message-bridge/state.ts",
         "aos/node.ts",
     ],
@@ -145,6 +147,7 @@ flatbuffer_ts_library(
         "aos/message-bridge/server-connection.ts",
         "aos/message-bridge/server-statistics.ts",
         "aos/message-bridge/server-channel-statistics.ts",
+        "aos/message-bridge/sctp-association-statistics.ts",
         "aos/message-bridge/state.ts",
         "aos/message-bridge.ts",
         "aos/node.ts",
@@ -310,6 +313,20 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "sctp_statistics",
+    srcs = [
+        "sctp_statistics.cc",
+    ],
+    hdrs = [
+        "sctp_statistics.h",
+    ],
+    deps = [
+        ":message_bridge_server_fbs",
+        "@com_google_absl//absl/log:absl_log",
+    ],
+)
+
 cc_test(
     name = "sctp_test",
     srcs = [
@@ -361,6 +378,33 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "sctp_interleaving_test",
+    size = "small",
+    srcs = [
+        "sctp_interleaving_test.cc",
+    ],
+    # CI's executors have I-DATA turned on, so not having it there is a failure.
+    # requires-network, since without it (and with
+    # --sandbox_default_allow_network=false) the sandbox gives the test a
+    # network namespace of its own, where net.sctp.intl_enable starts at 0
+    # whatever the host has.  It talks to loopback on ports the kernel picks,
+    # and sends a few INITs to TEST-NET-1 (192.0.2.0/24), which nothing answers.
+    args = ["--sctp_idata=idata"] if RUNNING_IN_CI else [],
+    tags = ["requires-network"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":sctp_client",
+        ":sctp_lib",
+        ":sctp_server",
+        "//aos:realtime",
+        "//aos/testing:googletest",
+        "//aos/time",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
+    ],
+)
+
 cc_library(
     name = "message_bridge_protocol",
     srcs = [
@@ -390,6 +434,7 @@ cc_library(
     deps = [
         ":message_bridge_client_fbs",
         ":message_bridge_server_fbs",
+        ":sctp_statistics",
         ":timestamp_fbs",
         ":timestamp_filter",
         "//aos:flatbuffer_merge",
@@ -435,6 +480,7 @@ cc_library(
         ":sctp_config_request_fbs",
         ":sctp_lib",
         ":sctp_server",
+        ":sctp_statistics",
         ":timestamp_channel",
         ":timestamp_fbs",
         "//aos:ftrace",
@@ -487,6 +533,7 @@ cc_library(
     deps = [
         ":message_bridge_client_fbs",
         ":message_bridge_server_fbs",
+        ":sctp_statistics",
         ":timestamp_filter",
         "//aos:flatbuffers",
         "//aos:macros",
@@ -516,6 +563,7 @@ cc_library(
         ":sctp_config_fbs",
         ":sctp_config_request_fbs",
         ":sctp_error",
+        ":sctp_statistics",
         ":timestamp_fbs",
         "//aos:ftrace",
         "//aos/containers:ring_buffer",
@@ -743,6 +791,7 @@ aos_config(
     name = "message_bridge_priority_test_config",
     src = "message_bridge_priority_test.json",
     flatbuffers = [
+        "//aos/events:test_message_fbs",
         ":remote_message_fbs",
         ":sctp_config_fbs",
         ":sctp_config_request_fbs",
@@ -769,14 +818,18 @@ cc_test(
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":message_bridge_client_lib",
+        ":message_bridge_protocol",
         ":message_bridge_server_fbs",
         ":message_bridge_test_lib",
         "//aos/events:shm_event_loop",
+        "//aos/events:test_message_fbs",
         "//aos/ipc_lib:event",
         "//aos/testing:googletest",
         "//aos/testing/ping_pong:ping_fbs",
         "//aos/testing/ping_pong:pong_fbs",
+        "//aos/time",
         "//aos/util:application_name",
+        "@com_google_absl//absl/flags:reflection",
     ],
 )
 
@@ -801,6 +854,7 @@ cc_test(
         ":message_bridge_client_lib",
         ":message_bridge_server_lib",
         ":message_bridge_test_lib",
+        ":sctp_statistics",
         "//aos:json_to_flatbuffer",
         "//aos:sha256",
         "//aos/events:shm_event_loop",
@@ -810,6 +864,7 @@ cc_test(
         "//aos/testing/ping_pong:ping_fbs",
         "//aos/testing/ping_pong:pong_fbs",
         "//aos/util:application_name",
+        "@com_google_absl//absl/flags:reflection",
     ],
 )
 

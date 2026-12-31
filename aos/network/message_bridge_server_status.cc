@@ -51,6 +51,8 @@ FlatbufferDetachedBuffer<ServerStatistics> MakeServerStatistics(
     connection_builder.add_state(State::DISCONNECTED);
     connection_builder.add_dropped_packets(0);
     connection_builder.add_retry_count(0);
+    connection_builder.add_send_buffer_full(0);
+    connection_builder.add_no_room_for_large_message(0);
     connection_builder.add_sent_packets(0);
     connection_builder.add_monotonic_offset(0);
     connection_builder.add_partial_deliveries(0);
@@ -146,6 +148,8 @@ MessageBridgeServerStatus::MessageBridgeServerStatus(
       initial_statistics.sent_packets = 0;
       initial_statistics.dropped_packets = 0;
       initial_statistics.retry_count = 0;
+      initial_statistics.send_buffer_full = 0;
+      initial_statistics.no_room_for_large_message = 0;
       channel_statistics[channel] = initial_statistics;
     }
 
@@ -155,6 +159,7 @@ MessageBridgeServerStatus::MessageBridgeServerStatus(
                   .channel_offsets_buffer =
                       std::vector<flatbuffers::Offset<ServerChannelStatistics>>(
                           channel_statistics.size()),
+                  .association = std::nullopt,
                   .timestamp_fetcher = event_loop_->MakeFetcher<Timestamp>(
                       other_timestamp_channel->name()->string_view()),
                   .filter = {},
@@ -209,6 +214,23 @@ void MessageBridgeServerStatus::AddPacketRetry(int node_index,
   node.channel_statistics[channel].retry_count++;
 }
 
+void MessageBridgeServerStatus::AddSendBufferFull(int node_index,
+                                                  const aos::Channel *channel) {
+  NodeState &node = nodes_[node_index].value();
+  ServerConnection *connection = node.server_connection;
+  connection->mutate_send_buffer_full(connection->send_buffer_full() + 1);
+  node.channel_statistics[channel].send_buffer_full++;
+}
+
+void MessageBridgeServerStatus::AddNoRoomForLargeMessage(
+    int node_index, const aos::Channel *channel) {
+  NodeState &node = nodes_[node_index].value();
+  ServerConnection *connection = node.server_connection;
+  connection->mutate_no_room_for_large_message(
+      connection->no_room_for_large_message() + 1);
+  node.channel_statistics[channel].no_room_for_large_message++;
+}
+
 void MessageBridgeServerStatus::SetBootUUID(int node_index,
                                             const UUID &boot_uuid) {
   nodes_[node_index].value().boot_uuid = boot_uuid;
@@ -228,7 +250,9 @@ void MessageBridgeServerStatus::ResetFilter(int node_index) {
 }
 
 void MessageBridgeServerStatus::Connect(
-    int node_index, monotonic_clock::time_point monotonic_now) {
+    int node_index, monotonic_clock::time_point monotonic_now,
+    std::optional<SctpAssociation> association) {
+  nodes_[node_index].value().association = association;
   ServerConnection *message = nodes_[node_index].value().server_connection;
   message->mutate_state(State::CONNECTED);
   // Only count connections if the timestamp changes.  This deduplicates
@@ -242,6 +266,7 @@ void MessageBridgeServerStatus::Connect(
 }
 
 void MessageBridgeServerStatus::Disconnect(int node_index) {
+  nodes_[node_index].value().association.reset();
   ServerConnection *message = nodes_[node_index].value().server_connection;
   message->mutate_state(State::DISCONNECTED);
   message->mutate_connected_since_time(
@@ -251,6 +276,7 @@ void MessageBridgeServerStatus::Disconnect(int node_index) {
 void MessageBridgeServerStatus::SendStatistics() {
   if (!send_) return;
   aos::Sender<ServerStatistics>::Builder builder = sender_.MakeBuilder();
+  flatbuffers::FlatBufferBuilder *fbb = builder.fbb();
 
   server_connection_offsets_.clear();
 
@@ -263,8 +289,8 @@ void MessageBridgeServerStatus::SendStatistics() {
     ABSL_CHECK(nodes_[node_index].has_value());
 
     flatbuffers::Offset<flatbuffers::String> node_name_offset =
-        builder.fbb()->CreateString(connection->node()->name()->string_view());
-    Node::Builder node_builder = builder.MakeBuilder<Node>();
+        fbb->CreateString(connection->node()->name()->string_view());
+    Node::Builder node_builder(*fbb);
     node_builder.add_name(node_name_offset);
     flatbuffers::Offset<Node> node_offset = node_builder.Finish();
 
@@ -272,8 +298,7 @@ void MessageBridgeServerStatus::SendStatistics() {
     if (connection->state() == State::CONNECTED &&
         nodes_[node_index].value().boot_uuid.has_value()) {
       boot_uuid_offset =
-          nodes_[node_index].value().boot_uuid.value().PackString(
-              builder.fbb());
+          nodes_[node_index].value().boot_uuid.value().PackString(fbb);
     }
 
     {
@@ -283,23 +308,32 @@ void MessageBridgeServerStatus::SendStatistics() {
       for (const auto &channel :
            nodes_[node_index].value().channel_statistics) {
         nodes_[node_index].value().channel_offsets_buffer.at(index) =
-            ServerChannelStatistics::Pack(*builder.fbb(), &channel.second);
+            ServerChannelStatistics::Pack(*fbb, &channel.second);
         index++;
       }
     }
     const flatbuffers::Offset<
         flatbuffers::Vector<flatbuffers::Offset<ServerChannelStatistics>>>
-        channels_offset = builder.fbb()->CreateVector(
+        channels_offset = fbb->CreateVector(
             nodes_[node_index].value().channel_offsets_buffer);
 
-    ServerConnection::Builder server_connection_builder =
-        builder.MakeBuilder<ServerConnection>();
+    flatbuffers::Offset<SctpAssociationStatistics> sctp_offset;
+    if (nodes_[node_index].value().association.has_value()) {
+      sctp_offset = PackSctpAssociationStatistics(
+          fbb, nodes_[node_index].value().association.value());
+    }
+
+    ServerConnection::Builder server_connection_builder(*fbb);
     server_connection_builder.add_node(node_offset);
     server_connection_builder.add_state(connection->state());
     server_connection_builder.add_dropped_packets(
         connection->dropped_packets());
     server_connection_builder.add_sent_packets(connection->sent_packets());
     server_connection_builder.add_retry_count(connection->retry_count());
+    server_connection_builder.add_send_buffer_full(
+        connection->send_buffer_full());
+    server_connection_builder.add_no_room_for_large_message(
+        connection->no_room_for_large_message());
     server_connection_builder.add_partial_deliveries(
         PartialDeliveries(node_index));
     server_connection_builder.add_channels(channels_offset);
@@ -330,16 +364,18 @@ void MessageBridgeServerStatus::SendStatistics() {
       server_connection_builder.add_boot_uuid(boot_uuid_offset);
     }
 
+    if (!sctp_offset.IsNull()) {
+      server_connection_builder.add_sctp(sctp_offset);
+    }
+
     server_connection_offsets_.emplace_back(server_connection_builder.Finish());
   }
 
   flatbuffers::Offset<
       flatbuffers::Vector<flatbuffers::Offset<ServerConnection>>>
-      server_connections_offset =
-          builder.fbb()->CreateVector(server_connection_offsets_);
+      server_connections_offset = fbb->CreateVector(server_connection_offsets_);
 
-  ServerStatistics::Builder server_statistics_builder =
-      builder.MakeBuilder<ServerStatistics>();
+  ServerStatistics::Builder server_statistics_builder(*fbb);
   server_statistics_builder.add_connections(server_connections_offset);
   server_statistics_builder.add_timestamp_send_failures(
       timestamp_failure_counter_.failures());
@@ -347,6 +383,30 @@ void MessageBridgeServerStatus::SendStatistics() {
       invalid_connection_count_);
 
   builder.CheckOk(builder.Send(server_statistics_builder.Finish()));
+}
+
+size_t MessageBridgeServerStatus::MaxStatisticsSize() const {
+  // Every connection up, with every field present.
+  ServerStatisticsT statistics;
+  for (const ServerConnection *connection :
+       *statistics_.message().connections()) {
+    const int node_index =
+        configuration::GetNodeIndex(event_loop_->configuration(),
+                                    connection->node()->name()->string_view());
+    ABSL_CHECK(nodes_[node_index].has_value());
+    std::unique_ptr<ServerConnectionT> server_connection =
+        std::make_unique<ServerConnectionT>();
+    server_connection->node = std::make_unique<NodeT>();
+    server_connection->node->name = connection->node()->name()->str();
+    server_connection->boot_uuid = UUID::Zero().ToString();
+    for (const auto &channel : nodes_[node_index].value().channel_statistics) {
+      server_connection->channels.emplace_back(
+          std::make_unique<ServerChannelStatisticsT>(channel.second));
+    }
+    server_connection->sctp = std::make_unique<SctpAssociationStatisticsT>();
+    statistics.connections.emplace_back(std::move(server_connection));
+  }
+  return MaxPackedSize(statistics);
 }
 
 void MessageBridgeServerStatus::Tick() {
